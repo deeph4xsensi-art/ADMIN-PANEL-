@@ -21,7 +21,7 @@ body{background:var(--bg-dark);color:var(--text-main);overflow-x:hidden;padding-
 .input-group i{position:absolute;left:15px;top:50%;transform:translateY(-50%);color:var(--text-muted)}
 .input-group input{width:100%;background:#000;border:1px solid var(--border-glass);padding:14px 14px 14px 40px;border-radius:10px;color:#fff;outline:none;font-size:14px}
 .input-group input:focus{border-color:var(--neon-green)}
-.btn-login{width:100%;background:var(--neon-green);color:#000;border:none;padding:14px;border-radius:10px;font-weight:800;font-size:14px;cursor:pointer;margin-top:10px}
+.btn-login{width:100%;background:var(--neon-green);color:#000;border:none;padding:14px;border-radius:10px;font-weight:800;font-size:14px;cursor:pointer;margin-top:10px}.btn-login:disabled{opacity:.65;cursor:wait}
 .btn-reset-login{width:100%;background:rgba(255,71,87,0.15);color:var(--neon-red);border:1px solid var(--neon-red);padding:12px;border-radius:10px;font-weight:800;font-size:12px;cursor:pointer;margin-top:12px}
 .admin-header{position:sticky;top:0;z-index:1000;background:rgba(3,5,9,.95);backdrop-filter:blur(20px);border-bottom:1px solid var(--border-glass);padding:12px 15px;display:flex;justify-content:space-between;align-items:center;gap:8px;}
 .brand{display:flex;align-items:center;gap:8px;font-family:'Oswald',sans-serif;font-size:18px;letter-spacing:1px;font-weight:600;flex-shrink:0;}
@@ -148,8 +148,9 @@ body{background:var(--bg-dark);color:var(--text-main);overflow-x:hidden;padding-
     <div class="input-group"><i class="fas fa-envelope"></i><input type="email" id="adminUser" placeholder="Admin Email" autocomplete="username"></div>
     <div class="input-group"><i class="fas fa-lock"></i><input type="password" id="adminPass" placeholder="Password" autocomplete="current-password"></div>
     <button class="btn-login" onclick="adminLogin()"><i class="fas fa-sign-in-alt"></i> LOGIN</button>
-    <button class="btn-reset-login" onclick="hardResetDatabase()"><i class="fas fa-radiation-alt"></i> 🔄 FULL RESET</button>
-    <p style="margin-top:16px;font-size:10px" id="loginHint">Default: h4xsensiapp@gmail.com / 123456</p>
+    <button type="button" onclick="adminForgot()" style="width:100%;background:transparent;border:1px solid var(--border-glass);color:var(--text-muted);padding:10px;border-radius:10px;font-size:12px;margin-top:10px;cursor:pointer">Password reset email bhejo</button>
+    <div id="adminLoginErr" style="display:none;margin-top:14px;padding:10px 12px;border-radius:10px;background:rgba(255,71,87,.12);border:1px solid #ff4757;color:#ffb3ba;font-size:12px;line-height:1.5;text-align:left;word-break:break-word"></div>
+    <p style="margin-top:16px;font-size:10px" id="loginHint">Firebase admin account se login karein</p>
   </div>
 </div>
 
@@ -786,9 +787,13 @@ function loadFirebase(cb){
           fbAuth=firebase.auth();
           fbDb=firebase.firestore();
           fbReady=true;
+          try{fbAuth.setPersistence(firebase.auth.Auth.Persistence.LOCAL).catch(()=>{});}catch(e){}
+          try{fbAuth.onAuthStateChanged(u=>{
+            // Refresh par admin ka saved session wapas lagao (sirf allowlist wale admin email ke liye)
+            if(u && u.email && !CURRENT_ADMIN && ADMIN_EMAILS.includes(String(u.email).toLowerCase())) enterAdmin(u);
+          });}catch(e){}
           const chip=document.getElementById('fbChip');
           if(chip){chip.className='fb-chip on';chip.innerHTML='<i class="fas fa-circle"></i> Firebase ON';}
-          startRealtimeListener();
         }catch(e){console.error("Firebase error:",e);}
         cb();
       };
@@ -799,59 +804,186 @@ function loadFirebase(cb){
   document.head.appendChild(s1);
 }
 
-const ADMIN_EMAIL_DEFAULT = 'h4xsensiapp@gmail.com';
-const ADMIN_PASSWORD_DEFAULT = '123456';
-const ADMIN_KEY = 'h4xdeep_admin_creds';
+const ADMIN_EMAILS = ['h4xsensiapp@gmail.com'];   // must match the email list in firestore.rules
 let CURRENT_ADMIN = null;
-let adminOverride = { email: ADMIN_EMAIL_DEFAULT, password: ADMIN_PASSWORD_DEFAULT };
+let LOCKED = {};                 // locked/{id} docs (code, passwords, file links)
+let ADMIN_SECRETS = {};          // adminSecrets/razorpay
+let _lockedReady = false, _migFailed = false, _migrating = false;
 
-(function loadAdminOverride(){
-  try {
-    const saved = JSON.parse(localStorage.getItem(ADMIN_KEY) || 'null');
-    if (saved && saved.email && saved.password) adminOverride = { email: saved.email, password: saved.password };
-    const hint = document.getElementById('loginHint');
-    if (hint) hint.innerText = `Current Admin: ${adminOverride.email}`;
-  } catch(e) { console.warn('Could not load saved admin credentials:', e); }
-})();
 
-function adminLogin(){
+/* ===== LOGIN ATTEMPT LIMITER (galat password/email par progressive wait) =====
+   Sirf FAILED login par lagta hai. Sahi login par counter reset. Signup par koi limit nahi.
+   Har email ka alag counter hai, isliye naya Gmail banane/login karne par pichle email ka lock nahi lagta. */
+const LOGIN_FREE_TRIES=3;                       // itni galat koshish tak koi wait nahi (badalna ho to yahin)
+const LOGIN_LOCK_STEPS=[10,30,120,3600,86400];  // seconds: 10 sec, 30 sec, 2 min, 1 ghanta, 1 din
+function _lfKey(e){return 'dc_lf_admin_'+String(e||'').trim().toLowerCase();}
+function _lfRead(e){try{const o=JSON.parse(localStorage.getItem(_lfKey(e))||'null');if(o&&typeof o.n==='number')return o;}catch(x){}return {n:0,until:0,last:0};}
+function _lfWrite(e,o){try{localStorage.setItem(_lfKey(e),JSON.stringify(o));}catch(x){}}
+function clearLoginFails(e){try{localStorage.removeItem(_lfKey(e));}catch(x){}}
+function loginLockLeft(e){
+  const o=_lfRead(e),now=Date.now();
+  if(o.n>0&&now>o.until&&now-o.last>86400000){clearLoginFails(e);return 0;}
+  return Math.max(0,Math.ceil((o.until-now)/1000));
+}
+function recordLoginFail(e){
+  const o=_lfRead(e),now=Date.now();
+  if(o.n>0&&now>o.until&&now-o.last>86400000)o.n=0;
+  o.n+=1;o.last=now;
+  const idx=o.n-LOGIN_FREE_TRIES;
+  o.until=idx>=0?now+LOGIN_LOCK_STEPS[Math.min(idx,LOGIN_LOCK_STEPS.length-1)]*1000:0;
+  _lfWrite(e,o);return o;
+}
+function fmtWait(s){
+  if(s<60)return s+' sec';
+  if(s<3600){const m=Math.floor(s/60),r=s%60;return m+' min'+(r?' '+r+' sec':'');}
+  const h=Math.floor(s/3600),m=Math.floor((s%3600)/60);return h+' ghanta'+(m?' '+m+' min':'');
+}
+
+
+let _admLockT=null;
+function loginMsg(msg,type){
+  try{showToast(msg,type||'success');}catch(e){}
+  const b=document.getElementById('adminLoginErr');if(!b)return;
+  clearInterval(_admLockT);
+  if(type==='error'){b.style.display='block';b.style.borderColor='#ff4757';b.textContent=msg;}
+  else{b.style.display='block';b.style.borderColor='#00ff88';b.style.color='#b8ffd9';b.textContent=msg;}
+}
+function showAdminLock(email){
+  clearInterval(_admLockT);
+  const b=document.getElementById('adminLoginErr');
+  const tick=()=>{const left=loginLockLeft(email);
+    if(left<=0){clearInterval(_admLockT);if(b){b.style.display='none';b.textContent='';}return;}
+    const m='⏳ Bahut galat attempts. '+fmtWait(left)+' baad dobara try karein.';
+    if(b){b.style.display='block';b.style.borderColor='#ff4757';b.style.color='#ffb3ba';b.textContent=m;}};
+  tick();_admLockT=setInterval(tick,1000);
+}
+
+async function adminLogin(){
   const email = document.getElementById('adminUser').value.trim().toLowerCase();
   const pass = document.getElementById('adminPass').value;
-  if (!email || !pass) { showToast('Gmail aur password enter karein.', 'error'); return; }
-  if (email === String(adminOverride.email).trim().toLowerCase() && pass === String(adminOverride.password)) {
-    CURRENT_ADMIN = { email: adminOverride.email };
-    document.getElementById('adminLogin').classList.add('hidden');
-    try { refreshDashboard(); renderAll(); } catch(e) { console.error('Admin render error:', e); }
-    showToast('Admin login successful!');
-  } else {
-    try { if (typeof logSecurityEvent === 'function') logSecurityEvent('FAILED_ADMIN_LOGIN', 'Email: ' + email); } catch(e) {}
-    showToast('Invalid Gmail ya password!', 'error');
+  const button = document.querySelector('#adminLogin .btn-login');
+  if (!email || !pass) { loginMsg('Admin email aur password dono enter karein.', 'error'); return; }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { loginMsg('Valid admin email enter karein.', 'error'); return; }
+  if (!fbReady || !fbAuth) { loginMsg('Firebase abhi load nahi hua. Internet check karke 5 sec baad try karein.', 'error'); return; }
+  if (!ADMIN_EMAILS.includes(email)) { loginMsg('Is email ko admin.html ke ADMIN_EMAILS allowlist me add karna hoga.', 'error'); return; }
+  { if (loginLockLeft(email) > 0) { showAdminLock(email); return; } }
+  if (button) { button.disabled = true; button.textContent = 'PLEASE WAIT...'; }
+  try {
+    const c = await fbAuth.signInWithEmailAndPassword(email, pass);
+    if (!c.user || c.user.email.toLowerCase() !== email) throw new Error('Firebase ne expected admin account return nahi kiya.');
+    clearLoginFails(email);
+    enterAdmin(c.user);
+    loginMsg('Admin login successful!');
+  } catch(e) {
+    const code = e.code || '';
+    let msg;
+    if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/invalid-login-credentials' || code === 'auth/user-not-found') {
+      recordLoginFail(email);
+      const left = loginLockLeft(email);
+      if (left > 0) { showAdminLock(email); return; }
+      msg = 'Firebase ne login reject kiya. Firebase Console me project sotiner-web-a508d → Authentication → Users kholkar exact email check karein. Account na ho to Add user karein; password galat/yaad nahi ho to Password reset dabayein.';
+    } else if (code === 'auth/operation-not-allowed') msg = 'Email/Password provider OFF hai. Firebase → Authentication → Sign-in method me enable karein.';
+    else if (code === 'auth/too-many-requests') msg = 'Bahut attempts hue. Kuch der wait karein, phir password reset karein.';
+    else if (code === 'auth/unauthorized-domain') msg = 'Ye website domain Firebase me authorized nahi hai. Firebase Console → Authentication → Settings → Authorized domains me apna domain (jaise yourname.vercel.app) add karein. (file se kholne par bhi yahi error aata hai — website ko http/https link se kholein.)';
+    else if (code === 'auth/invalid-api-key' || code === 'auth/api-key-not-valid') msg = 'Firebase API key galat/restricted hai. Google Cloud Console me API key ke website restrictions check karein.';
+    else if (code === 'auth/web-storage-unsupported') msg = 'Browser storage/cookies blocked hain. Private mode band karein ya cookies allow karein.';
+    else if (code === 'auth/network-request-failed') msg = 'Network problem. Internet aur Firebase domain access check karein.';
+    else if (code === 'auth/invalid-email') msg = 'Email format valid nahi hai.';
+    else if (code === 'auth/user-disabled') msg = 'Firebase Authentication me ye account disabled hai.';
+    else msg = 'Login fail (' + (code || 'unknown') + '): ' + (e.message || 'Unknown error');
+    loginMsg(msg + (code ? '  [' + code + ']' : ''), 'error');
+  } finally {
+    if (button) { button.disabled = false; button.innerHTML = '<i class="fas fa-sign-in-alt"></i> LOGIN'; }
   }
+}
+
+
+function enterAdmin(user){
+  CURRENT_ADMIN = { email: user.email, uid: user.uid };
+  document.getElementById('adminLogin').classList.add('hidden');
+  const ne = document.getElementById('newAdminUser'); if (ne) { ne.value = user.email; ne.readOnly = true; }
+  if (!window._adminListeners) { window._adminListeners = true; startRealtimeListener(); startAdminExtras(); }
+  else { try { refreshDashboard(); renderAll(); } catch(e) {} }
+}
+
+async function adminForgot(){
+  const email = (document.getElementById('adminUser')?.value || ADMIN_EMAILS[0] || '').trim().toLowerCase();
+  if (!email || !ADMIN_EMAILS.includes(email)) { showToast('Admin allowlist wala email enter karein, phir reset dabayein.', 'error'); return; }
+  if (!fbReady || !fbAuth) { showToast('Firebase abhi load nahi hua. Thodi der baad try karein.', 'error'); return; }
+  try {
+    await fbAuth.sendPasswordResetEmail(email);
+    showToast('Password reset request bheji gayi. Inbox/Spam check karein: ' + email);
+  } catch(e) {
+    const code=e.code||'';
+    const msg=code==='auth/user-not-found'
+      ? 'Is email ka Firebase Authentication account nahi mila. Pehle Authentication → Users me account create karein.'
+      : code==='auth/operation-not-allowed'
+      ? 'Email/Password provider enable karein.'
+      : 'Reset fail ('+code+'): '+(e.message||'Unknown error');
+    showToast(msg, 'error');
+  }
+}
+
+function startAdminExtras(){
+  fbDb.collection('locked').onSnapshot(snap=>{
+    const m = {}; snap.forEach(d=>{ m[d.id] = d.data(); });
+    LOCKED = m; _lockedReady = true;
+    try { if (CURRENT_ADMIN) { renderSourceCodes(); renderAdminMyTools(); } } catch(e) {}
+    migrateLockedContent();
+  }, err=>console.warn('locked listener:', err));
+  fbDb.collection('adminSecrets').doc('razorpay').get().then(d=>{ if (d.exists) ADMIN_SECRETS = d.data(); try{renderUnifiedPaymentSettings();}catch(e){} }).catch(()=>{});
+}
+const LOCK_TOOL_FIELDS=['code','password','url'], LOCK_SRC_FIELDS=['fileUrl','zipPassword','notes'];
+function getLocked(id, legacy){ return LOCKED[id] || legacy || {}; }
+async function lockedSet(id, data){ await fbDb.collection('locked').doc(id).set(Object.assign({}, data, {updatedAt: Date.now()})); LOCKED[id] = Object.assign({}, data); }
+async function lockedDelete(id){ try { await fbDb.collection('locked').doc(id).delete(); delete LOCKED[id]; } catch(e) { console.warn('locked delete failed', e); } }
+
+/* One-time move of old code/password/file links/Razorpay secret out of the public app/data document */
+async function migrateLockedContent(){
+  if (_migrating || _migFailed || !_lockedReady || !CURRENT_ADMIN || !fbReady || !dbHydratedFromFirebase || dbPendingWrites>0) return;
+  const need = [];
+  (db.myTools||[]).forEach(t=>{ if (LOCK_TOOL_FIELDS.some(f=>f in t)) need.push(['tool', t, LOCK_TOOL_FIELDS]); });
+  (db.sourceCodes||[]).forEach(x=>{ if (LOCK_SRC_FIELDS.some(f=>f in x)) need.push(['source', x, LOCK_SRC_FIELDS]); });
+  const cfgSecret = !!(db.config && 'rzpKeySecret' in db.config);
+  if (!need.length && !cfgSecret) return;
+  _migrating = true;
+  try {
+    for (const [kind, item, fields] of need) {
+      if (!LOCKED[item.id]) { const d = { kind }; fields.forEach(f=>{ d[f] = item[f] || ''; }); await lockedSet(item.id, d); }
+    }
+    if (cfgSecret) {
+      await fbDb.collection('adminSecrets').doc('razorpay').set({ rzpKeySecret: db.config.rzpKeySecret || '' }, { merge: true });
+      ADMIN_SECRETS.rzpKeySecret = db.config.rzpKeySecret || '';
+    }
+    need.forEach(([k, item, fields])=>fields.forEach(f=>{ delete item[f]; }));
+    if (cfgSecret) delete db.config.rzpKeySecret;
+    const ok = await persist();
+    if (ok) showToast('🔐 Locked content secure collection me shift ho gaya');
+    else _migFailed = true;
+  } catch(e) { _migFailed = true; console.error(e); showToast('Migration fail: ' + (e.message||e.code||e), 'error'); }
+  finally { _migrating = false; }
 }
 
 function logoutAdmin(){
   CURRENT_ADMIN = null;
-  document.getElementById('adminLogin').classList.remove('hidden');
-  document.getElementById('adminUser').value = '';
-  document.getElementById('adminPass').value = '';
+  try { fbAuth.signOut().finally(()=>location.reload()); } catch(e) { location.reload(); }
 }
 
-function changeAdminCreds(){
-  const email = document.getElementById('newAdminUser').value.trim().toLowerCase();
+async function changeAdminCreds(){
   const p1 = document.getElementById('newAdminPass').value;
   const p2 = document.getElementById('newAdminPass2').value;
-  if (!email || !p1 || !p2) { showToast('Saare credential fields bharein.', 'error'); return; }
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { showToast('Gmail address sahi nahi hai.', 'error'); return; }
+  if (!p1 || !p2) { showToast('Naya password dono fields me bharein.', 'error'); return; }
   if (p1 !== p2) { showToast('Dono password match nahi karte.', 'error'); return; }
-  if (p1.length < 6) { showToast('Password kam se kam 6 characters ka rakhein.', 'error'); return; }
-  adminOverride = { email, password: p1 };
-  try { localStorage.setItem(ADMIN_KEY, JSON.stringify(adminOverride)); } catch(e) { showToast('Browser storage mein save nahi ho paya.', 'error'); return; }
-  const hint = document.getElementById('loginHint');
-  if (hint) hint.innerText = `Current Admin: ${adminOverride.email}`;
-  showToast('Admin login details update ho gaye.');
+  if (p1.length < 8) { showToast('Password kam se kam 8 characters ka rakhein.', 'error'); return; }
+  try {
+    await fbAuth.currentUser.updatePassword(p1);
+    document.getElementById('newAdminPass').value = ''; document.getElementById('newAdminPass2').value = '';
+    showToast('Admin password update ho gaya.');
+  } catch(e) { showToast(e.code==='auth/requires-recent-login' ? 'Security ke liye logout karke dobara login karein, phir password badlein.' : ('Update fail: ' + (e.message||e.code)), 'error'); }
 }
 
 async function hardResetDatabase(){
+  if(!CURRENT_ADMIN){showToast('Pehle admin login karein.','error');return;}
   if(!confirm('⚠️ FULL RESET — SAB KUCH DELETE HO JAAYEGA!\n\nContinue?')) return;
   if(!confirm('⚠️ FINAL CONFIRMATION\n\nThis action deletes and rebuilds the app database. It does NOT reset or create any Admin Gmail/password.\n\nReally sure?')) return;
   showToast('🔄 Resetting...');
@@ -862,9 +994,7 @@ async function hardResetDatabase(){
       await fbDb.collection('app').doc('data').set(buildDefaultDB());
     } catch(e){}
   }
-  adminOverride = { email: ADMIN_EMAIL_DEFAULT, password: ADMIN_PASSWORD_DEFAULT };
-  try { localStorage.setItem(ADMIN_KEY, JSON.stringify(adminOverride)); } catch(e){}
-  db = buildDefaultDB();
+  db = attachBase(buildDefaultDB());
   persist();
   setTimeout(()=>{ showToast('✅ Reset complete!'); setTimeout(()=>location.reload(), 1500); }, 1000);
 }
@@ -917,6 +1047,67 @@ function buildDefaultDB(){
   };
 }
 
+/* ===== SAFE SAVE: 3-way merge. Stale / default copies can never overwrite newer cloud data ===== */
+function attachBase(o){
+  if(o&&typeof o==='object'){try{Object.defineProperty(o,'__base',{value:JSON.parse(JSON.stringify(o)),enumerable:false,writable:true,configurable:true});}catch(e){}}
+  return o;
+}
+const __isObj=v=>v!==null&&typeof v==='object'&&!Array.isArray(v);
+const __eq=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+function __key(x){
+  if(__isObj(x)){ if(x.id!=null)return 'id:'+x.id; if(x.code!=null)return 'code:'+x.code; }
+  return 'j:'+JSON.stringify(x);
+}
+function safeMerge(base,next,fresh){
+  if(base!==undefined&&__eq(base,next))return fresh;            // we did not touch this part -> keep the cloud value
+  if(__isObj(next)&&(fresh===undefined||__isObj(fresh))&&(base===undefined||__isObj(base))){
+    const out=Object.assign({},fresh||{}),b=base||{},f=fresh||{};
+    for(const k of Object.keys(next))out[k]=safeMerge(b[k],next[k],f[k]);
+    for(const k of Object.keys(b))if(!(k in next))delete out[k];
+    return out;
+  }
+  if(Array.isArray(next)&&(fresh===undefined||Array.isArray(fresh))&&(base===undefined||Array.isArray(base))
+     &&next.every(__isObj)&&(base||[]).every(__isObj)&&(fresh||[]).every(__isObj)){
+    return __mergeArr(base||[],next,fresh||[]);
+  }
+  return next;
+}
+function __mergeArr(base,next,fresh){
+  const bm=new Map(base.map(x=>[__key(x),x])),nm=new Map(next.map(x=>[__key(x),x]));
+  const out=fresh.slice(),idx=new Map(out.map((x,i)=>[__key(x),i]));
+  const removed=new Set();for(const k of bm.keys())if(!nm.has(k))removed.add(k);
+  for(const [k,item] of nm){
+    if(!bm.has(k)){ if(idx.has(k))out[idx.get(k)]=safeMerge(undefined,item,out[idx.get(k)]); else{out.push(item);idx.set(k,out.length-1);} }
+    else if(!__eq(bm.get(k),item)){ if(idx.has(k))out[idx.get(k)]=safeMerge(bm.get(k),item,out[idx.get(k)]); }
+  }
+  return out.filter(x=>!removed.has(__key(x)));
+}
+async function safeCloudWrite(fbDb,data){
+  const base=data&&data.__base;
+  if(!base){const e=new Error('NOT_LOADED');e.code='NOT_LOADED';throw e;}
+  const next=JSON.parse(JSON.stringify(data));
+  const ref=fbDb.collection('app').doc('data');
+  return fbDb.runTransaction(async tx=>{
+    const snap=await tx.get(ref);
+    if(!snap.exists){const e=new Error('MISSING');e.code='MISSING';throw e;}
+    const fresh=snap.data();
+    const merged=JSON.parse(JSON.stringify(safeMerge(base,next,fresh)));
+    const str=JSON.stringify(merged);
+    if(str.length>1000000){const e=new Error('TOO_BIG');e.code='TOO_BIG';e.bytes=str.length;throw e;}
+    if(str!==JSON.stringify(fresh))tx.set(ref,merged);
+    return merged;
+  });
+}
+function describeSaveError(e,forAdmin){
+  const c=e&&e.code;
+  if(c==='NOT_LOADED')return 'Server ka data abhi load nahi hua — data safe rakhne ke liye save roka gaya. Thodi der baad try karein.';
+  if(!forAdmin)return 'Save nahi ho paya. Thodi der baad dobara try karein.';
+  if(c==='MISSING')return 'Firebase database document missing hai. Pehle backup restore karein; save nahi kiya.';
+  if(c==='TOO_BIG'||c==='invalid-argument')return 'Database 1MB limit cross kar raha hai'+(e.bytes?' ('+Math.round(e.bytes/1024)+' KB)':'')+'. Gallery se base64 screenshots mat daalo, image LINKS use karo ya purana data delete karo.';
+  if(c==='permission-denied')return 'Firestore rules ne write block kiya (permission denied). Rules check karein.';
+  return 'Firebase save fail hua: '+((e&&e.message)||'unknown');
+}
+
 const DB = {
   key:'elitezone_db_v2',
   load(){
@@ -941,34 +1132,78 @@ let dbWriteChain=Promise.resolve();
 let dbPendingWrites=0;
 let dbWriteErrorShown=false;
 let dbHydratedFromFirebase=false;
+let deferredSnap=null;
 async function syncToFirebase(data){
   if(!fbReady || !fbDb) throw new Error('Firebase abhi connect nahi hua. Connection complete hone ke baad dobara Save karein.');
   if(!dbHydratedFromFirebase) throw new Error('Firebase ka purana database abhi load ho raha hai. Products safe rakhne ke liye thodi der baad Save karein.');
   const snapshot=JSON.parse(JSON.stringify(data));
+  if(data.__base)Object.defineProperty(snapshot,'__base',{value:data.__base,enumerable:false});
   dbPendingWrites++;
-  const write=dbWriteChain.then(()=>fbDb.collection('app').doc('data').set(snapshot, { merge: true }));
+  const write=dbWriteChain.then(()=>safeCloudWrite(fbDb,snapshot));   // transaction + 3-way merge
   dbWriteChain=write.catch(err=>{console.error('Firebase save failed:',err);});
   try{
     await write;
     return true;
   }catch(error){
     console.error('Firebase save failed:',error);
-    throw new Error('Firebase save fail hua. Firestore rules/permission check karein; changes ko successful nahi maana gaya.');
+    throw new Error(describeSaveError(error,true));
   }finally{
     dbPendingWrites=Math.max(0,dbPendingWrites-1);
+    if(dbPendingWrites===0&&deferredSnap){const s=deferredSnap;deferredSnap=null;try{applyRemote(s);}catch(e){console.error(e);}}
   }
 }
 async function persist(){
   if(!dbHydratedFromFirebase){showToast('Firebase ka existing data abhi load nahi hua. Data safe rakhne ke liye Save roka gaya. Thodi der baad try karein.','error');return false;}
-  DB.save(db);
   try{
     refreshDashboard();
     await syncToFirebase(db);
-    dbWriteErrorShown=false;
+    DB.save(db);
     return true;
   }catch(error){
-    if(!dbWriteErrorShown){showToast(error.message||'Save failed','error');dbWriteErrorShown=true;}
+    showToast(error.message||'Save failed','error');
+    /* Cloud me save nahi hua -> admin screen par bhi fake "saved" data mat dikhao */
+    try{
+      if(dbPendingWrites===0&&fbReady&&fbDb){
+        const s=await fbDb.collection('app').doc('data').get();
+        if(s.exists){applyRemote(s);}
+      }
+    }catch(e){}
     return false;
+  }
+}
+
+function applyRemote(snap){
+  if(snap.exists){
+    db = attachBase(snap.data());
+    if(!db.reviews) db.reviews=[];
+    if(!db.visitorLogs) db.visitorLogs=[];
+    if(!db.sourcePurchases) db.sourcePurchases=[];
+    if(!db.notifications) db.notifications=[];
+    if(!db.subscription) db.subscription = buildDefaultDB().subscription;
+    if(!db.subscription.payments) db.subscription.payments = [];
+    if(!db.subscription.userSubs) db.subscription.userSubs = [];
+    if(!db.subscription.plans) db.subscription.plans = buildDefaultDB().subscription.plans;
+    if(!db.premium) db.premium = buildDefaultDB().premium;
+    if(!db.tools) db.tools = buildDefaultDB().tools;
+    try{ localStorage.setItem(DB.key, JSON.stringify(db)); }catch(e){}
+    if(CURRENT_ADMIN){
+      try{
+        const ae=document.activeElement;
+        const typing=ae&&/^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName)&&ae.closest&&ae.closest('.admin-view,.modal');
+        refreshDashboard();
+        if(!typing) renderAll();   /* admin type kar raha ho to form reset mat karo */
+      }catch(e){}
+      setTimeout(migrateLockedContent,0);
+    }
+  } else {
+    const hasSavedRecords = ['products','modApks','sourceCodes','myTools','myToolPurchases','sourcePurchases','orders','users','deposits']
+      .some(key => Array.isArray(db && db[key]) && db[key].length > 0);
+    if(hasSavedRecords){
+      fbDb.collection('app').doc('data').set(JSON.parse(JSON.stringify(db))).catch(err=>console.error('Existing local database could not be restored:',err));
+    } else {
+      console.warn('Firestore data document is missing. No empty database was written. Restore the existing database backup before saving.');
+      showToast('Database document missing — no products were overwritten. Restore your Firebase data backup.', 'error');
+    }
   }
 }
 
@@ -976,36 +1211,8 @@ function startRealtimeListener(){
   if(!fbReady || !fbDb)return;
   fbDb.collection('app').doc('data').onSnapshot(snap=>{
     dbHydratedFromFirebase=true;
-    if(dbPendingWrites>0)return;
-    if(snap.exists){
-      const remote = snap.data();
-      db = remote;
-      if(!db.reviews) db.reviews=[];
-      if(!db.visitorLogs) db.visitorLogs=[];
-      if(!db.sourcePurchases) db.sourcePurchases=[];
-      if(!db.notifications) db.notifications=[];
-      if(!db.subscription) db.subscription = buildDefaultDB().subscription;
-      if(!db.subscription.payments) db.subscription.payments = [];
-      if(!db.subscription.userSubs) db.subscription.userSubs = [];
-      if(!db.subscription.plans) db.subscription.plans = buildDefaultDB().subscription.plans;
-      if(!db.premium) db.premium = buildDefaultDB().premium;
-      if(!db.tools) db.tools = buildDefaultDB().tools;
-      try{ localStorage.setItem(DB.key, JSON.stringify(db)); }catch(e){}
-      if(CURRENT_ADMIN){
-        try{ refreshDashboard(); renderAll(); }catch(e){}
-      }
-    } else {
-      // Do not create an empty/default database automatically. Keep the locally
-      // saved full database intact; only upload it when it contains real records.
-      const hasSavedRecords = ['products','modApks','sourceCodes','myTools','myToolPurchases','sourcePurchases','orders','users','deposits']
-        .some(key => Array.isArray(db && db[key]) && db[key].length > 0);
-      if(hasSavedRecords){
-        syncToFirebase(db).catch(err=>console.error('Existing local database could not be restored:',err));
-      } else {
-        console.warn('Firestore data document is missing. No empty database was written. Restore the existing database backup before saving.');
-        showToast('Database document missing — no products were overwritten. Restore your Firebase data backup.', 'error');
-      }
-    }
+    if(dbPendingWrites>0){deferredSnap=snap;return;}
+    applyRemote(snap);
   }, err=>{dbHydratedFromFirebase=false;console.warn("Listener error:", err);showToast('Firebase se existing data load nahi hua. Abhi koi Save nahi kiya ja sakta.','error');});
 }
 
@@ -1140,7 +1347,7 @@ function refreshDashboard(){
 }
 
 /* ==================== ADMIN MANAGED MY TOOLS ==================== */
-function adminAddMyTool(){
+async function adminAddMyTool(){
   const type=document.getElementById('admToolType').value==='termux'?'termux':'python';
   const name=document.getElementById('admToolName').value.trim();
   const desc=document.getElementById('admToolDesc').value.trim();
@@ -1159,21 +1366,26 @@ function adminAddMyTool(){
   if(!code.trim()&&!rawUrl){showToast('Code ya download URL add karein','error');return;}
   if(rawUrl&&!url){showToast('Valid http/https URL dein','error');return;}
   db.myTools=db.myTools||[];
+  let item=null,id;
   if(editId){
-    const item=db.myTools.find(x=>x.id===editId);
+    item=db.myTools.find(x=>x.id===editId);
     if(!item){showToast('Tool not found','error');return;}
-    /* Preserve original ID, purchase history and any fields not edited here. */
-    Object.assign(item,{type,name,desc,image,features,screenshots,price,code,password,url,updatedAt:Date.now()});
+    id=item.id;
   }else{
     const pythonCount=db.myTools.filter(x=>x.type==='python'&&x.enabled!==false).length;
     if(type==='python'&&pythonCount>=50){showToast('Maximum 50 Python tools allowed. Existing tools ko edit ya disable karein.','error');return;}
-    db.myTools.push({id:'MT'+Date.now(),type,name,desc,image,features,screenshots,price,code,password,url,enabled:true,createdAt:Date.now()});
+    id='MT'+Date.now();
   }
-  persist().then(saved=>{
-    renderAdminMyTools();
-    if(saved){adminCancelToolEdit();showToast(editId?'Tool updated':'Tool user panel mein add ho gaya');}
-    else{showToast('Save nahi hua. Firebase connection/rules check karein; form data abhi clear nahi kiya.','error');}
-  });
+  /* Secret fields go to the protected locked/{id} document, never into the public app/data document */
+  try{await lockedSet(id,{kind:'tool',code,password,url});}
+  catch(e){showToast('Locked content save fail: '+(e.code||e.message)+' — Firestore rules / admin login check karein.','error');return;}
+  const pub={type,name,desc,image,features,screenshots,price};
+  if(item){Object.assign(item,pub,{updatedAt:Date.now()});LOCK_TOOL_FIELDS.forEach(f=>{delete item[f];});}
+  else db.myTools.push(Object.assign({id},pub,{enabled:true,createdAt:Date.now()}));
+  const saved=await persist();
+  renderAdminMyTools();
+  if(saved){adminCancelToolEdit();showToast(editId?'Tool updated':'Tool user panel mein add ho gaya');}
+  else{showToast('Save nahi hua. Firebase connection/rules check karein; form data abhi clear nahi kiya.','error');}
 }
 
 /* ===== TOOL SCREENSHOTS ===== */
@@ -1197,8 +1409,8 @@ async function addToolShotsFromGallery(input){
 function adminEditMyTool(id){const t=(db.myTools||[]).find(x=>x.id===id);if(!t)return;
   document.getElementById('admToolEditId').value=t.id;document.getElementById('admToolType').value=t.type||'python';
   document.getElementById('admToolName').value=t.name||'';document.getElementById('admToolDesc').value=t.desc||'';document.getElementById('admToolImage').value=t.image||'';
-  document.getElementById('admToolPrice').value=Number(t.price)||0;document.getElementById('admToolCode').value=t.code||'';
-  document.getElementById('admToolPassword').value=t.password||'';document.getElementById('admToolUrl').value=t.url||'';
+  const L=getLocked(t.id,t);document.getElementById('admToolPrice').value=Number(t.price)||0;document.getElementById('admToolCode').value=L.code||'';
+  document.getElementById('admToolPassword').value=L.password||'';document.getElementById('admToolUrl').value=L.url||'';
   document.getElementById('admToolFeatures').value=(t.features||[]).join(',');window._toolShots=(t.screenshots||[]).slice();renderToolShots();
   document.getElementById('admToolSubmitBtn').innerHTML='<i class="fas fa-save"></i> UPDATE TOOL';document.getElementById('admToolCancelBtn').style.display='block';
   document.getElementById('view-mytools').scrollIntoView({behavior:'smooth'});
@@ -1226,10 +1438,10 @@ function renderAdminMyTools(){
     </div>`;
   }).join('');
 }
-function adminDeleteMyTool(id){if(!confirm('Is tool ko user panel se delete karein?'))return;db.myTools=(db.myTools||[]).filter(t=>t.id!==id);persist();renderAdminMyTools();showToast('Tool deleted');}
+function adminDeleteMyTool(id){if(!confirm('Is tool ko user panel se delete karein?'))return;db.myTools=(db.myTools||[]).filter(t=>t.id!==id);lockedDelete(id);persist();renderAdminMyTools();showToast('Tool deleted');}
 
 /* ==================== SOURCE CODE ==================== */
-function addSourceCode(){
+async function addSourceCode(){
   const title=document.getElementById('srcTitle').value.trim();
   const desc=document.getElementById('srcDesc').value.trim();
   const price=Number(document.getElementById('srcPrice').value||0);
@@ -1241,22 +1453,25 @@ function addSourceCode(){
   const features=document.getElementById('srcFeatures').value.split(',').map(f=>f.trim()).filter(f=>f);
   const screenshots=(window._srcShots||[]).slice();
   const subsOnly=document.getElementById('srcSubsOnly').value==='true';
-  
   if(!title){showToast('Title required','error');return;}
   if(detailsUrl && !/^https?:\/\//i.test(detailsUrl)){showToast('Valid Telegram details URL dein','error');return;}
   if(price>0 && !fileUrl){showToast('File URL required for paid source','error');return;}
   if(price>0 && !zipPassword){showToast('ZIP password required','error');return;}
-  
   db.sourceCodes=db.sourceCodes||[];
-  const editId=window._editingSourceId;const existing=editId&&(db.sourceCodes||[]).find(x=>x.id===editId);if(existing)Object.assign(existing,{title,desc,price,image,screenshots,detailsUrl,fileUrl,zipPassword,notes,features,subsOnly,updatedAt:Date.now()});else db.sourceCodes.push({id:'SRC'+Date.now(),title,desc,price,image,screenshots,detailsUrl,fileUrl,zipPassword,notes,features,subsOnly,time:Date.now()});window._editingSourceId=null;
-  persist();
+  const editId=window._editingSourceId;const existing=editId&&db.sourceCodes.find(x=>x.id===editId);
+  const id=existing?existing.id:'SRC'+Date.now();
+  try{await lockedSet(id,{kind:'source',fileUrl,zipPassword,notes});}
+  catch(e){showToast('Locked content save fail: '+(e.code||e.message)+' — Firestore rules / admin login check karein.','error');return;}
+  const pub={title,desc,price,image,screenshots,detailsUrl,features,subsOnly};
+  if(existing){Object.assign(existing,pub,{updatedAt:Date.now()});LOCK_SRC_FIELDS.forEach(f=>{delete existing[f];});}
+  else db.sourceCodes.push(Object.assign({id},pub,{time:Date.now()}));
+  const ok=await persist();
+  if(!ok){showToast('Save nahi hua — form data rakha gaya hai.','error');return;}
+  window._editingSourceId=null;
   renderSourceCodes();
   showToast(existing?'Source updated':'✅ Source added!');
   const srcBtn=document.querySelector('#view-sourcezone button[onclick="addSourceCode()"]');if(srcBtn)srcBtn.innerHTML='<i class="fas fa-plus"></i> ADD SOURCE CODE';
-  
-  ['srcTitle','srcDesc','srcImage','srcDetailsUrl','srcFileUrl','srcZipPassword','srcNotes','srcFeatures'].forEach(id=>{
-    const e=document.getElementById(id); if(e) e.value='';
-  });
+  ['srcTitle','srcDesc','srcImage','srcDetailsUrl','srcFileUrl','srcZipPassword','srcNotes','srcFeatures'].forEach(i=>{const el=document.getElementById(i); if(el) el.value='';});
   document.getElementById('srcPrice').value='49';
   document.getElementById('srcSubsOnly').value='false';
   window._srcShots=[];renderSrcShots();
@@ -1330,8 +1545,8 @@ function renderSourceCodes(){
       
       <div style="background:rgba(255,71,87,0.08);border:1px solid rgba(255,71,87,0.3);border-radius:8px;padding:10px;margin:8px 0;font-size:10px">
         <p style="color:var(--neon-red);font-weight:700;margin-bottom:4px"><i class="fas fa-lock"></i> LOCKED CONTENT</p>
-        <p style="color:var(--text-muted);word-break:break-all;margin-bottom:2px">🔗 ${s.fileUrl||'—'}</p>
-        <p style="color:var(--text-muted);font-family:monospace">🔑 ${s.zipPassword||'—'}</p>
+        <p style="color:var(--text-muted);word-break:break-all;margin-bottom:2px">🔗 ${securitySafe(getLocked(s.id,s).fileUrl)||'—'}</p>
+        <p style="color:var(--text-muted);font-family:monospace">🔑 ${securitySafe(getLocked(s.id,s).zipPassword)||'—'}</p>
       </div>
       
       <div class="btn-row">
@@ -1437,8 +1652,8 @@ function editSourceCode(id){
   const x=(db.sourceCodes||[]).find(v=>v.id===id);if(!x)return;
   document.getElementById('srcTitle').value=x.title||'';document.getElementById('srcDesc').value=x.desc||'';
   document.getElementById('srcPrice').value=Number(x.price)||0;document.getElementById('srcImage').value=x.image||'';document.getElementById('srcDetailsUrl').value=x.detailsUrl||'';
-  document.getElementById('srcFileUrl').value=x.fileUrl||'';document.getElementById('srcZipPassword').value=x.zipPassword||'';
-  document.getElementById('srcNotes').value=x.notes||'';document.getElementById('srcFeatures').value=(x.features||[]).join(',');
+  const L=getLocked(x.id,x);document.getElementById('srcFileUrl').value=L.fileUrl||'';document.getElementById('srcZipPassword').value=L.zipPassword||'';
+  document.getElementById('srcNotes').value=L.notes||'';document.getElementById('srcFeatures').value=(x.features||[]).join(',');
   document.getElementById('srcSubsOnly').value=x.subsOnly?'true':'false';
   window._srcShots=(x.screenshots||[]).slice();renderSrcShots();
   window._editingSourceId=id;const btn=document.querySelector('#view-sourcezone button[onclick="addSourceCode()"]');if(btn)btn.innerHTML='<i class="fas fa-save"></i> UPDATE SOURCE';
@@ -1448,7 +1663,7 @@ function deleteSourceCode(id){
   if(!confirm('Delete? All purchases bhi delete ho jayenge.'))return;
   db.sourceCodes=(db.sourceCodes||[]).filter(s=>s.id!==id);
   db.sourcePurchases=(db.sourcePurchases||[]).filter(p=>p.sourceId!==id);
-  persist();
+  lockedDelete(id);persist();
   renderSourceCodes();
   refreshDashboard();
 }
@@ -1926,7 +2141,7 @@ function renderUnifiedPaymentSettings(){
   set('payIndiaQr',c.qrImageUrl||'');set('payIndiaMin',c.minDeposit||50);set('payTimer',c.paymentTimerMinutes||10);
   set('payUsdEnabled',String(c.usdPaymentsEnabled===true));set('payUsdProvider',c.usdProvider||'');set('payUsdLink',c.usdPaymentLink||'');
   set('payUsdRate',c.usdToInrRate||'');set('payUsdMin',c.minUsdDeposit||1);
-  set('cfgRzpKeyId',c.rzpKeyId||'');set('cfgRzpKeySecret',c.rzpKeySecret||'');
+  set('cfgRzpKeyId',c.rzpKeyId||'');set('cfgRzpKeySecret',ADMIN_SECRETS.rzpKeySecret||c.rzpKeySecret||'');
   const currentMode=(db.settings&&db.settings.paymentMode)||'manual';
   document.querySelectorAll('[data-mode]').forEach(b=>{b.className=b.dataset.mode===currentMode?'btn btn-green':'btn btn-outline';});
   const modeDesc=document.getElementById('modeDesc');if(modeDesc){modeDesc.innerHTML=currentMode==='manual'?'<b>Manual:</b> User UTR → Admin approve':currentMode==='auto_upi'?'<b>Auto UPI:</b> API verification mode selected':currentMode==='auto_razorpay'?'<b>Razorpay:</b> Gateway mode selected':'<b>Both:</b> Manual and gateway modes selected';}
@@ -1974,7 +2189,13 @@ function saveSocial(){
   db.config.linkWa=wa;db.config.linkMail=document.getElementById('cfgLinkMail').value.trim();
   persist(); showToast('Social links saved');
 }
-function saveRazorpay(){ db.config=db.config||{}; db.config.rzpKeyId=document.getElementById('cfgRzpKeyId').value.trim(); db.config.rzpKeySecret=document.getElementById('cfgRzpKeySecret').value.trim(); persist(); showToast('Saved'); }
+async function saveRazorpay(){
+  db.config=db.config||{};db.config.rzpKeyId=document.getElementById('cfgRzpKeyId').value.trim();delete db.config.rzpKeySecret;
+  const secret=document.getElementById('cfgRzpKeySecret').value.trim();
+  try{await fbDb.collection('adminSecrets').doc('razorpay').set({rzpKeySecret:secret},{merge:true});ADMIN_SECRETS.rzpKeySecret=secret;}
+  catch(e){showToast('Secret key save fail: '+(e.code||e.message),'error');return;}
+  persist();showToast('Saved');
+}
 
 /* ==================== SUBSCRIPTION ==================== */
 function saveSubSetting(key,val){ db.subscription=db.subscription||{}; db.subscription[key]=val; persist(); showToast('Saved'); }
@@ -2258,6 +2479,7 @@ function renderAll(){
 }
 
 window.addEventListener('DOMContentLoaded',()=>{
+  if(location.protocol==='file:'){const b=document.getElementById('adminLoginErr');if(b){b.style.display='block';b.textContent='⚠️ Page file se khula hai. Firebase login file:// par nahi chalta — website ke https link (Vercel/GitHub Pages) se kholein.';}}
   const passEl=document.getElementById('adminPass');
   if(passEl) passEl.addEventListener('keypress',e=>{if(e.key==='Enter')adminLogin();});
   loadAdForEdit();
@@ -2268,4 +2490,4 @@ loadFirebase(()=>{
 });
 </script>
 </body>
-</html>
+                                                                       </html>
